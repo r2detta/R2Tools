@@ -4,7 +4,7 @@
 bl_info = {
     "name": "R2Tools",
     "author": "r2detta",
-    "version": (1, 0, 1),
+    "version": (1, 0, 4),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > R2Tools",
     "description": "R2Tools for Shapekeys, Vertex Operations and Weight Collections",
@@ -14,7 +14,7 @@ bl_info = {
 import bpy
 import bmesh
 import math
-from mathutils import Vector
+from mathutils import Vector, Euler
 from mathutils.kdtree import KDTree
 from bpy.types import Panel, Operator, PropertyGroup, UIList
 from bpy.props import (
@@ -1798,6 +1798,113 @@ def _draw_weightr2_panel(layout, context):
 
 
 # ---------------------------------------------------------------------------
+# Rotation Flip — yerel quaternion delta (Euler sırası, tek parça dönüşüm)
+# ---------------------------------------------------------------------------
+
+class RotationFlipProperties(PropertyGroup):
+    angle_x: FloatProperty(
+        name="Delta X",
+        description="Rotation delta around local X (intrinsic order follows Euler Order below)",
+        default=0.0,
+        subtype='ANGLE',
+    )
+    angle_y: FloatProperty(
+        name="Delta Y",
+        description="Rotation delta around local Y (intrinsic order follows Euler Order below)",
+        default=0.0,
+        subtype='ANGLE',
+    )
+    angle_z: FloatProperty(
+        name="Delta Z",
+        description="Rotation delta around local Z (intrinsic order follows Euler Order below)",
+        default=0.0,
+        subtype='ANGLE',
+    )
+    euler_order: EnumProperty(
+        name="Euler Order",
+        description="Order used to build the delta quaternion from Delta X/Y/Z",
+        items=[
+            ('XYZ', "XYZ", "Euler XYZ"),
+            ('XZY', "XZY", "Euler XZY"),
+            ('YXZ', "YXZ", "Euler YXZ"),
+            ('YZX', "YZX", "Euler YZX"),
+            ('ZXY', "ZXY", "Euler ZXY"),
+            ('ZYX', "ZYX", "Euler ZYX"),
+        ],
+        default='XYZ',
+    )
+
+
+class OBJECT_OT_R2RotationFlip(Operator):
+    bl_idname = "object.r2_rotation_flip"
+    bl_label = "Rotation Flip"
+    bl_description = (
+        "Rotate object pivot (local orientation) only; mesh stays fixed in world space. "
+        "Does not change Object Delta rotation (Unity-friendly)"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != 'OBJECT':
+            return False
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH'
+
+    def execute(self, context):
+        obj = context.active_object
+        props = obj.rotation_flip_props
+        old_rotation_mode = obj.rotation_mode
+
+        delta_euler = Euler(
+            (props.angle_x, props.angle_y, props.angle_z),
+            props.euler_order,
+        )
+        delta_q = delta_euler.to_quaternion()
+
+        mw_old = obj.matrix_world.copy()
+
+        loc, rot, sca = obj.matrix_basis.decompose()
+        q_new = (rot @ delta_q).normalized()
+
+        obj.rotation_mode = 'QUATERNION'
+        obj.rotation_quaternion = q_new
+        obj.location = loc
+        obj.scale = sca
+
+        depsgraph = context.evaluated_depsgraph_get()
+        obj_eval = obj.evaluated_get(depsgraph)
+        mw_new = obj_eval.matrix_world.copy()
+
+        t_fix = mw_new.inverted_safe() @ mw_old
+
+        mesh = obj.data
+        for v in mesh.vertices:
+            v.co = t_fix @ v.co
+
+        if mesh.shape_keys:
+            for kb in mesh.shape_keys.key_blocks:
+                for v_el in kb.data:
+                    v_el.co = t_fix @ v_el.co
+
+        mesh.update()
+
+        if old_rotation_mode == 'QUATERNION':
+            obj.rotation_mode = 'QUATERNION'
+            obj.rotation_quaternion = q_new
+        elif old_rotation_mode == 'AXIS_ANGLE':
+            obj.rotation_mode = 'AXIS_ANGLE'
+            axis, angle = q_new.to_axis_angle()
+            obj.rotation_axis_angle = Vector((axis[0], axis[1], axis[2], angle))
+        else:
+            obj.rotation_mode = old_rotation_mode
+            obj.rotation_euler = q_new.to_euler(old_rotation_mode)
+
+        self.report({'INFO'}, "Rotation Flip applied (pivot only; mesh world position unchanged)")
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
 # R2Tools Panels - Her araç ayrı bölüm (Tool sekmesindeki gibi collapsible)
 # ---------------------------------------------------------------------------
 
@@ -1829,6 +1936,46 @@ class R2TOOLS_PT_ShapeKeys(bpy.types.Panel):
             row.operator("shaper2.create_symmetry", text="Create Symmetry")
         else:
             layout.label(text="Please select a mesh with shape keys.")
+
+
+class R2TOOLS_PT_RotationFlip(bpy.types.Panel):
+    bl_label = "Rotation Flip"
+    bl_idname = "R2TOOLS_PT_RotationFlip"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'R2Tools'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.mode == 'OBJECT'
+            and context.active_object is not None
+            and context.active_object.type == 'MESH'
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        obj = context.active_object
+        props = obj.rotation_flip_props
+
+        box = layout.box()
+        box.label(text="Pivot rotation (local delta)", icon='ORIENTATION_GIMBAL')
+        box.label(text="Mesh stays in world space; only pivot/orientation changes.")
+        box.label(text="Object Delta rotation is not modified.")
+
+        col = box.column(align=True)
+        col.prop(props, "angle_x")
+        col.prop(props, "angle_y")
+        col.prop(props, "angle_z")
+        col.prop(props, "euler_order")
+
+        row = layout.row()
+        row.scale_y = 1.4
+        row.operator("object.r2_rotation_flip", icon='FILE_REFRESH')
 
 
 class R2TOOLS_PT_ShapeKeyTransfer(bpy.types.Panel):
@@ -2139,6 +2286,9 @@ classes = (
     WEIGHTR2_OT_set_active_vertex_group,
     # R2Tools Panels (her biri ayrı bölüm, Tool sekmesi gibi)
     R2TOOLS_PT_ShapeKeys,
+    RotationFlipProperties,
+    OBJECT_OT_R2RotationFlip,
+    R2TOOLS_PT_RotationFlip,
     R2TOOLS_PT_ShapeKeyTransfer,
     R2TOOLS_PT_VertexTransfer,
     R2TOOLS_PT_VertAxis,
@@ -2156,6 +2306,7 @@ def register():
     bpy.types.Scene.axis_select_props = bpy.props.PointerProperty(type=AxisSelectProperties)
     bpy.types.Scene.vertex_transfer_props = PointerProperty(type=VertexTransferProperties)
     bpy.types.Object.shape_key_transfer_props = PointerProperty(type=ShapeKeyTransferProperties)
+    bpy.types.Object.rotation_flip_props = PointerProperty(type=RotationFlipProperties)
     bpy.types.Object.weight_collections_props = PointerProperty(type=WeightCollectionsProperties)
 
 
@@ -2166,6 +2317,8 @@ def unregister():
         del bpy.types.Scene.vertex_transfer_props
     if hasattr(bpy.types.Object, "shape_key_transfer_props"):
         del bpy.types.Object.shape_key_transfer_props
+    if hasattr(bpy.types.Object, "rotation_flip_props"):
+        del bpy.types.Object.rotation_flip_props
     if hasattr(bpy.types.Object, "weight_collections_props"):
         del bpy.types.Object.weight_collections_props
 
