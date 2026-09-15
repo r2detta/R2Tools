@@ -1,116 +1,113 @@
 # R2Tools
 
-Blender addon that combines **ShapeR2**, **VertR2**, and **WeightR2** into a single panel. It provides tools for shape keys, vertex operations, and vertex group (weight) management.
+A Blender add-on that gathers shape key, vertex and weight tools into a single
+sidebar tab, so the things you reach for while modeling and rigging sit in one
+place instead of three.
 
-**Location:** View3D → Sidebar (N-panel) → **R2Tools** tab  
-**Blender:** 4.5+  
-**Author:** r2detta
-
----
+**Where:** 3D Viewport → Sidebar (N) → **R2Tools**  
+**Needs:** Blender 4.5 or newer
 
 ## Installation
 
-1. In Blender: **Edit → Preferences → Add-ons**
-2. Click **Install…** and select `R2Tools.py`
-3. Enable **R2Tools** in the add-on list
-4. Open the sidebar (N) in the 3D Viewport and switch to the **R2Tools** tab
+1. Download this repository as a ZIP: **Code → Download ZIP**
+2. Drag the ZIP into Blender, or open **Edit → Preferences → Add-ons** and pick
+   **Install from Disk…** from the dropdown in the top right
+3. Enable **R2Tools** in the list
+4. In the 3D Viewport press **N** and open the **R2Tools** tab
 
----
+To update later, install the newer ZIP the same way.
 
-## Panels & Tools
+## Panels
+
+Each tool has its own collapsible panel:
+
+| Panel | What it is for |
+| --- | --- |
+| Shape Keys | Mirroring a shape key to the other side of the mesh |
+| Shape Key Transfer | Copying shape keys, and their drivers, between meshes |
+| Vertex Transfer | Copying vertex positions between meshes |
+| Axis Selection | Selecting vertices by which side of an axis they are on |
+| Center Selection | Selecting the vertices that sit on the center line |
+| Symmetry Snap | Bringing a mesh back into symmetry |
+| Mirror Tools | Mirroring crease, seam and sharp edges |
+| Vertex Gradient | Painting a color gradient along an axis |
+| Weight Collections | Grouping vertex groups and editing weights |
 
 ### Shape Keys
 
-- **Shape key list** — View and switch between shape keys on the active mesh.
-- **Create Symmetry** — Duplicates the active shape key, renames it (e.g. `.L` ↔ `.R`), and mirrors it. Useful for left/right facial or body shape keys.
+Lists the shape keys of the active mesh. **Create Symmetry** takes the selected
+key, swaps `.L` for `.R` in its name (or the other way round) and mirrors the
+shape onto that key — the usual way to complete a left/right pair of facial or
+body shapes. Run it again on a pair that already exists and it simply updates
+the mirrored key, keeping its driver and its position in the list.
 
 ### Shape Key Transfer
 
-Copy shape keys (and optionally drivers) from one mesh to another. The **target** is the active object; the **source** is chosen in the panel.
+Copies shape keys from a source mesh onto the active one. Choose the source in
+the panel, then a mode:
 
-- **Enable** — Turn shape key transfer on for the active object and set the source.
-- **Transfer Mode**
-  - **Full Transfer** — Copies full shape key data (vertex positions). Source and target must have the **same vertex count**.
-  - **Names Only** — Creates shape keys with the same names and values but no vertex data (e.g. for different topology).
-- **Auto Transfer All** — Option to transfer all shape keys in one go.
-- **Only Selected Vertices** — When using Full Transfer, only selected source vertices are used; their data is written to the same vertex indices on the target.
-- **Transfer All** — Runs a full or names-only transfer for all shape keys, depending on the mode.
-- **Transfer Drivers** — Copies drivers from the source’s shape keys to the target’s **matching** shape key names (e.g. for rig-driven expressions).
-- **Per-shape-key buttons** — Transfer a single shape key (full data or name only) from the list.
+- **Full Transfer** copies the actual shapes. Both meshes need the same vertex
+  count, and the panel tells you when they do not match.
+- **Names Only** recreates the keys with the same names and values but no shape
+  data, which is what you want when the topology differs.
+
+**Transfer All** runs the whole list at once and **Transfer Drivers** brings
+over the drivers of any keys whose names appear on both meshes. Every key in
+the list also has its own button if you only need one of them. **Only Selected
+Vertices** narrows a full transfer down to the part of the source you selected.
 
 ### Vertex Transfer
 
-Copy vertex **positions** from a source mesh to a target mesh by **vertex index**. Useful when you have two meshes with the same topology (e.g. from another app or a retopology) and want to match positions or bake shape key results.
+Copies vertex positions from one mesh onto another — handy when the same model
+comes back from another application, or after a retopology that kept the vertex
+order.
 
-- **Source / Target** — Scene objects to copy from and to.
-- **Blend Factor** — Blend between target’s current positions and the transferred positions (0 = no change, 1 = full transfer).
-- **Transfer to Active Shapekey** — If the target has shape keys, transfer into the **active** shape key; otherwise into the base mesh.
-- **Only Selected Vertices** — Transfer only for vertex indices that are selected on the source.
-- **Transfer Vertex Positions** — Runs the transfer.
-- **Compare Vertex Counts** — Reports whether source and target have the same number of vertices.
-- **Create Transfer ShapeKey** — Adds a new shape key on the target (e.g. “TransferKey”) so you can transfer into it.
+- **Blend Factor** eases the result in, from no change to the full transfer.
+- **Transfer to Active Shapekey** writes into the active shape key instead of
+  the base mesh, and **Create Transfer ShapeKey** adds a key to write into.
+- **Only Selected Vertices** limits the transfer to your selection.
+- **Compare Vertex Counts** tells you whether the two meshes line up at all.
 
 ### Axis Selection
 
-Select or deselect vertices by which side of the global axes they lie on.
-
-- **X / Y / Z** — Toggles for positive (+) and negative (-) sides of each axis.
-- **Select Vertices** — Selects vertices on the chosen sides.
-- **Deselect Vertices** — Deselects vertices on the chosen sides.
-
-Useful for quick half-mesh selection (e.g. left/right) or cleaning up by axis.
+Turn on the sides you are after — `+` and `-` for X, Y and Z — then **Select
+Vertices** or **Deselect Vertices**. The quick way to grab one half of a mesh.
 
 ### Center Selection
 
-- **Axes (X, Y, Z)** — Which axes to consider as “center”.
-- **Threshold** — Max distance from the origin (in the chosen axes) for a vertex to count as “center”.
-- **Select Center Vertices** — Selects vertices within that distance from the center.
-
-Handy for selecting center-line vertices (e.g. nose, spine) or verts that should stay on the symmetry plane.
+Selects the vertices sitting on the center line. Choose which axes to measure
+and how far from zero still counts as center, then **Select Center Vertices**.
+Useful before you touch anything near a symmetry plane.
 
 ### Symmetry Snap
 
-Move vertices to match their symmetric counterpart or to the midpoint between them.
+Repairs a mesh that has drifted out of symmetry. Set the **Mirror Axis**, and
+the **Search Threshold** that decides how far away a counterpart may be, then:
 
-- **Mirror Axis** — Axis used for symmetry (X, Y, or Z).
-- **Search Threshold** — Max distance to find a matching vertex on the opposite side.
-- **Snap to Symmetry** — Moves selected vertices to the position of their symmetric pair (direction controlled in **Mirror Tools**).
-- **Snap to Middle** — Moves selected vertices to the midpoint between them and their symmetric pair.
-- **Check Symmetry** — Reports how symmetric the mesh is (useful after modeling or importing).
+- **Snap to Symmetry** moves the selected vertices onto their counterparts.
+- **Snap to Middle** meets them halfway instead.
+- **Check Symmetry** reports how symmetric the mesh currently is.
 
 ### Mirror Tools
 
-Apply mirroring to **mesh attributes** (not geometry) on the current selection. Uses the same symmetry axis and direction as set in the addon.
+Mirrors edge attributes rather than geometry, so both halves match after you
+have only worked on one. Pick the direction, then apply **Crease**, **Seam** or
+**Sharp** to the selection.
 
-- **Mirror Direction** — Positive → Negative or Negative → Positive.
-- **Crease** — Mirror edge crease values.
-- **Seam** — Mirror UV seam flags.
-- **Sharp** — Mirror sharp edge flags.
+### Vertex Gradient
 
-Useful after modeling one side to get consistent edge attributes on both sides.
+Paints a gradient into the mesh's vertex colors, black at one end of the chosen
+axis and your color at the other. Set **Axis Direction** and **Color (1)**,
+then **Apply Vertex Gradient**. If the mesh has no color attribute yet, one is
+created for you. Works in Object and Edit mode.
 
 ### Weight Collections
 
-Organize vertex groups into **collections** and quickly inspect or edit weights on selected vertices.
+Keeps a long vertex group list manageable. Gather related groups into
+collections — "Face", "Arm.L", whatever suits the rig — and make any of them the
+active group from there. The panel also shows the weights of the selected
+vertex in Edit and Weight Paint mode; click a value to type a new one.
 
-- **Vertex Groups list** — All vertex groups on the object (same idea as in the Properties panel).
-- **Weight Collections** — Create/remove collections and add/remove vertex groups to/from the active collection. Lets you group related bones or deformers (e.g. “Face”, “Arm.L”).
-- **Groups in Collection** — In the active collection, set the **active vertex group** or remove a group from the collection.
-- **Selected Vertex Weights** — For the first selected vertex (Edit or Weight Paint), shows its weights; click a value to open **Set Vertex Weight** and change it. Use **Set Active Vertex Group** (radio icon) to make that group active.
+## License
 
-Helps keep vertex groups organized and speeds up weight tweaking on specific verts.
-
----
-
-## Summary
-
-| Section            | Purpose |
-|--------------------|--------|
-| **Shape Keys**     | View shape keys; create mirrored L/R shape keys. |
-| **Shape Key Transfer** | Copy shape keys (and drivers) between same-topology or different-topology meshes. |
-| **Vertex Transfer**    | Copy vertex positions by index (with blend and shape key support). |
-| **Axis Selection**     | Select/deselect by X/Y/Z positive or negative side. |
-| **Center Selection**   | Select vertices near the center (configurable axis and threshold). |
-| **Symmetry Snap**      | Snap verts to symmetry or to midpoint; check symmetry. |
-| **Mirror Tools**       | Mirror crease, seam, and sharp edge attributes. |
-| **Weight Collections** | Organize vertex groups and edit weights on selected vertices. |
+GPL-3.0-or-later — see [LICENSE](LICENSE).

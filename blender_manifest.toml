@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "R2Tools"
+version = "1.0.5"
+name = "R2Tools"
+tagline = "Shape key, vertex and weight collection tools in one sidebar"
+maintainer = "r2detta"
+type = "add-on"
+
+website = "https://github.com/r2detta/R2Tools"
+
+blender_version_min = "4.5.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["Mesh", "Object"]

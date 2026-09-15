@@ -1,26 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # R2Tools - ShapeR2, VertR2, WeightR2 combined
 
-bl_info = {
-    "name": "R2Tools",
-    "author": "r2detta",
-    "version": (1, 0, 4),
-    "blender": (4, 5, 0),
-    "location": "View3D > Sidebar > R2Tools",
-    "description": "R2Tools for Shapekeys, Vertex Operations and Weight Collections",
-    "category": "Object",
-}
-
 import bpy
 import bmesh
 import math
-from mathutils import Vector, Euler
+from mathutils import Vector
 from mathutils.kdtree import KDTree
 from bpy.types import Panel, Operator, PropertyGroup, UIList
 from bpy.props import (
     PointerProperty,
     BoolProperty,
     FloatProperty,
+    FloatVectorProperty,
     StringProperty,
     EnumProperty,
     CollectionProperty,
@@ -37,7 +28,6 @@ class ShapeKeyTransferProperties(PropertyGroup):
         if not self.enabled:
             self.source_object = None
             self.transfer_mode = 'FULL'
-            self.auto_transfer = False
             self.only_selected_vertices = False
 
     enabled: BoolProperty(
@@ -69,12 +59,6 @@ class ShapeKeyTransferProperties(PropertyGroup):
             ),
         ],
         default='FULL',
-    )
-
-    auto_transfer: BoolProperty(
-        name="Auto Transfer All",
-        description="Automatically transfer all shape keys from source to target",
-        default=False,
     )
 
     only_selected_vertices: BoolProperty(
@@ -454,6 +438,181 @@ class OBJECT_OT_TransferDrivers(Operator):
         return {'FINISHED'}
 
 
+def _shape_key_value_path(name):
+    return f'key_blocks["{name}"].value'
+
+
+def _dump_rna_properties(source, skip=()):
+    """Snapshot the writable RNA properties of a struct as plain values.
+
+    The values are copied out eagerly because the struct they came from is
+    freed once the shape key is removed.
+    """
+    values = {}
+    for prop in source.bl_rna.properties:
+        if prop.is_readonly or prop.identifier in skip or prop.identifier == "rna_type":
+            continue
+        try:
+            value = getattr(source, prop.identifier)
+        except Exception:
+            continue
+        if prop.type == 'FLOAT' and getattr(prop, "array_length", 0) > 1:
+            value = tuple(value)
+        values[prop.identifier] = value
+    return values
+
+
+def _load_rna_properties(target, values):
+    for identifier, value in values.items():
+        try:
+            setattr(target, identifier, value)
+        except Exception:
+            pass
+
+
+def _serialize_driver(fcurve):
+    """Snapshot a driver F-Curve so it can be rebuilt after the key is removed."""
+    driver = fcurve.driver
+    data = {
+        "extrapolation": fcurve.extrapolation,
+        "mute": fcurve.mute,
+        "lock": fcurve.lock,
+        "hide": fcurve.hide,
+        "type": driver.type,
+        "expression": driver.expression,
+        "use_self": getattr(driver, "use_self", False),
+        "variables": [],
+        "keyframes": [],
+        "modifiers": [],
+    }
+
+    for var in driver.variables:
+        var_data = {"name": var.name, "type": var.type, "targets": []}
+        for target in var.targets:
+            var_data["targets"].append({
+                "id_type": getattr(target, "id_type", None),
+                "id": target.id,
+                "bone_target": target.bone_target,
+                "data_path": target.data_path,
+                "transform_type": target.transform_type,
+                "transform_space": target.transform_space,
+                "rotation_mode": getattr(target, "rotation_mode", None),
+            })
+        data["variables"].append(var_data)
+
+    for kp in fcurve.keyframe_points:
+        data["keyframes"].append({
+            "co": tuple(kp.co),
+            "handle_left": tuple(kp.handle_left),
+            "handle_right": tuple(kp.handle_right),
+            "handle_left_type": kp.handle_left_type,
+            "handle_right_type": kp.handle_right_type,
+            "interpolation": kp.interpolation,
+            "easing": kp.easing,
+        })
+
+    for mod in fcurve.modifiers:
+        data["modifiers"].append((mod.type, _dump_rna_properties(mod, skip=("type",))))
+
+    return data
+
+
+def _capture_shape_key_driver(shape_keys, name):
+    """Return the serialized driver of a shape key value, or None."""
+    anim = shape_keys.animation_data
+    if not anim:
+        return None
+    path = _shape_key_value_path(name)
+    for fcurve in anim.drivers:
+        if fcurve.data_path == path:
+            return _serialize_driver(fcurve)
+    return None
+
+
+def _remove_shape_key_drivers(shape_keys, name):
+    anim = shape_keys.animation_data
+    if not anim:
+        return
+    path = _shape_key_value_path(name)
+    for fcurve in list(anim.drivers):
+        if fcurve.data_path == path:
+            try:
+                anim.drivers.remove(fcurve)
+            except Exception:
+                pass
+
+
+def _apply_shape_key_driver(shape_keys, name, data):
+    """Rebuild a driver captured by _capture_shape_key_driver on a shape key."""
+    if not data:
+        return False
+
+    _remove_shape_key_drivers(shape_keys, name)
+
+    try:
+        fcurve = shape_keys.driver_add(_shape_key_value_path(name))
+    except Exception:
+        return False
+
+    driver = fcurve.driver
+    driver.type = data["type"]
+
+    # Drivers start out with one auto-generated variable in some Blender builds.
+    for var in list(driver.variables):
+        driver.variables.remove(var)
+
+    for var_data in data["variables"]:
+        var = driver.variables.new()
+        var.type = var_data["type"]
+        var.name = var_data["name"]
+        for i, target_data in enumerate(var_data["targets"]):
+            if i >= len(var.targets):
+                break
+            target = var.targets[i]
+            # id_type must be set before id, otherwise the pointer is rejected.
+            for attr in ("id_type", "id", "bone_target", "data_path",
+                         "transform_type", "transform_space", "rotation_mode"):
+                value = target_data.get(attr)
+                if value is None:
+                    continue
+                try:
+                    setattr(target, attr, value)
+                except Exception:
+                    pass
+
+    # The expression is assigned after the variables so it resolves immediately.
+    driver.expression = data["expression"]
+    try:
+        driver.use_self = data["use_self"]
+    except Exception:
+        pass
+
+    for mod in list(fcurve.modifiers):
+        fcurve.modifiers.remove(mod)
+    for mod_type, mod_values in data["modifiers"]:
+        try:
+            new_mod = fcurve.modifiers.new(type=mod_type)
+        except Exception:
+            continue
+        _load_rna_properties(new_mod, mod_values)
+
+    for kp_data in data["keyframes"]:
+        kp = fcurve.keyframe_points.insert(kp_data["co"][0], kp_data["co"][1])
+        kp.handle_left = kp_data["handle_left"]
+        kp.handle_right = kp_data["handle_right"]
+        kp.handle_left_type = kp_data["handle_left_type"]
+        kp.handle_right_type = kp_data["handle_right_type"]
+        kp.interpolation = kp_data["interpolation"]
+        kp.easing = kp_data["easing"]
+
+    fcurve.extrapolation = data["extrapolation"]
+    fcurve.mute = data["mute"]
+    fcurve.lock = data["lock"]
+    fcurve.hide = data["hide"]
+    fcurve.update()
+    return True
+
+
 class SHAPER2_OT_CreateSymmetry(bpy.types.Operator):
     bl_idname = "shaper2.create_symmetry"
     bl_label = "Create Symmetry"
@@ -492,20 +651,26 @@ class SHAPER2_OT_CreateSymmetry(bpy.types.Operator):
             self.report({'WARNING'}, "Selected shape key does not contain .L or .R")
             return {'CANCELLED'}
 
-        # Check if shape key with new_name already exists
-        if new_name in shape_keys.key_blocks:
-            obj.shape_key_remove(shape_keys.key_blocks[new_name])
+        # An existing target key is overwritten in place instead of being
+        # removed and re-added: that keeps its slot in the list, its settings
+        # and its driver untouched, and leaves every other key where it is.
+        target_key = shape_keys.key_blocks.get(new_name)
+        existed = target_key is not None
 
-        # Add a new shape key
-        new_key = obj.shape_key_add(name=new_name, from_mix=False)
+        # The driver is snapshotted purely as a safety net, so it can be put
+        # back if anything downstream drops it.
+        old_driver = _capture_shape_key_driver(shape_keys, new_name) if existed else None
 
-        # Copy coordinates from the active key to the new key
+        if not existed:
+            target_key = obj.shape_key_add(name=new_name, from_mix=False)
+
+        # Copy coordinates from the source key to the target key
         for i, pt in enumerate(active_key.data):
-            new_key.data[i].co = pt.co.copy()
+            target_key.data[i].co = pt.co.copy()
 
-        # Set the newly created key as the active one to perform the mirror operation
-        new_idx = shape_keys.key_blocks.find(new_key.name)
-        obj.active_shape_key_index = new_idx
+        # Set the target key as the active one to perform the mirror operation
+        previous_index = obj.active_shape_key_index
+        obj.active_shape_key_index = shape_keys.key_blocks.find(target_key.name)
 
         # Mirror the shape key (requires the object to be in OBJECT mode)
         if bpy.context.object.mode != 'OBJECT':
@@ -513,11 +678,23 @@ class SHAPER2_OT_CreateSymmetry(bpy.types.Operator):
 
         if bpy.ops.object.shape_key_mirror.poll():
             bpy.ops.object.shape_key_mirror(use_topology=False)
-            self.report({'INFO'}, f"Created symmetry: {name} -> {new_key.name}")
         else:
+            obj.active_shape_key_index = previous_index
             self.report({'WARNING'}, "Could not mirror shape key. Make sure geometry supports mirroring.")
             return {'CANCELLED'}
 
+        message = f"Created symmetry: {name} -> {target_key.name}"
+        if old_driver and not _capture_shape_key_driver(shape_keys, new_name):
+            if _apply_shape_key_driver(shape_keys, new_name, old_driver):
+                message += " (driver restored)"
+            else:
+                message += " - driver could not be restored"
+                self.report({'WARNING'}, message)
+                return {'FINISHED'}
+        elif existed:
+            message += " (updated in place)"
+
+        self.report({'INFO'}, message)
         return {'FINISHED'}
 
 
@@ -1393,11 +1570,157 @@ class OBJECT_OT_MirrorSharp(bpy.types.Operator):
 
 
 # ---------------------------------------------------------------------------
+# VertR2 - Vertex Gradient
+# ---------------------------------------------------------------------------
+
+VERTEX_GRADIENT_START_COLOR = (0.0, 0.0, 0.0, 1.0)
+
+VERTEX_GRADIENT_AXIS_MAP = {
+    'X_POS': (0, True),
+    'X_NEG': (0, False),
+    'Y_POS': (1, True),
+    'Y_NEG': (1, False),
+    'Z_POS': (2, True),
+    'Z_NEG': (2, False),
+}
+
+
+def _ensure_active_color_attribute(mesh):
+    attrs = mesh.color_attributes
+    if attrs.active_color is not None:
+        return attrs.active_color
+    if len(attrs) > 0:
+        attrs.active_color_index = 0
+        return attrs.active_color
+    attr = attrs.new(name="Color", type='FLOAT_COLOR', domain='POINT')
+    attrs.active_color_index = len(attrs) - 1
+    return attr
+
+
+def _get_vertex_local_coords(mesh, context):
+    if context.mode == 'EDIT_MESH':
+        bm = bmesh.from_edit_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        return [v.co.copy() for v in bm.verts]
+    return [v.co.copy() for v in mesh.vertices]
+
+
+def _set_attribute_color(color_data, color):
+    color_data.color = color
+    color_data.color_srgb = color
+
+
+def _write_vertex_colors(mesh, color_attr, vertex_colors):
+    if color_attr.domain == 'POINT':
+        for i, color in enumerate(vertex_colors):
+            _set_attribute_color(color_attr.data[i], color)
+    elif color_attr.domain == 'CORNER':
+        for loop in mesh.loops:
+            _set_attribute_color(color_attr.data[loop.index], vertex_colors[loop.vertex_index])
+    else:
+        raise ValueError(f"Unsupported color attribute domain: {color_attr.domain}")
+
+
+def _lerp_color(start, end, t):
+    return tuple(start[i] + (end[i] - start[i]) * t for i in range(4))
+
+
+class VertexGradientProperties(PropertyGroup):
+    axis_direction: EnumProperty(
+        name="Axis Direction",
+        description="Axis and direction for the gradient",
+        items=[
+            ('X_POS', "+X", "Minimum X is black, maximum X is end color"),
+            ('X_NEG', "-X", "Maximum X is black, minimum X is end color"),
+            ('Y_POS', "+Y", "Minimum Y is black, maximum Y is end color"),
+            ('Y_NEG', "-Y", "Maximum Y is black, minimum Y is end color"),
+            ('Z_POS', "+Z", "Minimum Z is black, maximum Z is end color"),
+            ('Z_NEG', "-Z", "Maximum Z is black, minimum Z is end color"),
+        ],
+        default='Z_POS',
+    )
+    end_color: FloatVectorProperty(
+        name="End Color",
+        description="Color applied at the gradient maximum (t=1)",
+        subtype='COLOR',
+        size=4,
+        min=0.0,
+        max=1.0,
+        default=(0.0, 1.0, 0.0, 1.0),
+    )
+
+
+class MESH_OT_apply_vertex_gradient(Operator):
+    bl_idname = "mesh.apply_vertex_gradient"
+    bl_label = "Apply Vertex Gradient"
+    bl_description = "Apply a linear vertex color gradient along the selected axis"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        return obj is not None and obj.type == 'MESH' and context.mode in {'OBJECT', 'EDIT_MESH'}
+
+    def execute(self, context):
+        obj = context.object
+        mesh = obj.data
+        props = context.scene.vertex_gradient_props
+
+        color_attr = _ensure_active_color_attribute(mesh)
+        if color_attr is None:
+            self.report({'ERROR'}, "Could not create or access a color attribute")
+            return {'CANCELLED'}
+
+        axis_idx, positive_is_one = VERTEX_GRADIENT_AXIS_MAP[props.axis_direction]
+        end_color = tuple(props.end_color)
+        start_color = VERTEX_GRADIENT_START_COLOR
+
+        vert_coords = _get_vertex_local_coords(mesh, context)
+        if not vert_coords:
+            self.report({'WARNING'}, "Mesh has no vertices")
+            return {'CANCELLED'}
+
+        axis_values = [co[axis_idx] for co in vert_coords]
+        min_val = min(axis_values)
+        max_val = max(axis_values)
+        range_val = max_val - min_val
+
+        if range_val == 0.0:
+            vertex_colors = [start_color] * len(vert_coords)
+            _write_vertex_colors(mesh, color_attr, vertex_colors)
+            mesh.update()
+            if context.mode == 'EDIT_MESH':
+                bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+            self.report({'INFO'}, "Flat mesh on selected axis; applied start color (black) to all vertices")
+            return {'FINISHED'}
+
+        vertex_colors = []
+        for co in vert_coords:
+            t = (co[axis_idx] - min_val) / range_val
+            if not positive_is_one:
+                t = 1.0 - t
+            vertex_colors.append(_lerp_color(start_color, end_color, t))
+
+        try:
+            _write_vertex_colors(mesh, color_attr, vertex_colors)
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+        mesh.update()
+        if context.mode == 'EDIT_MESH':
+            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+
+        self.report({'INFO'}, f"Vertex gradient applied on {color_attr.name} ({len(vert_coords)} vertices)")
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
 # WeightR2 - UIList, Properties, Operators, Helpers
 # ---------------------------------------------------------------------------
 
 class WEIGHTR2_UL_vertex_groups(UIList):
-    """Vertex gruplarını Properties panelindeki gibi liste olarak gösterir."""
+    """Lists the object's vertex groups the same way the Properties panel does."""
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         if self.layout_type in {"DEFAULT", "COMPACT"}:
@@ -1602,7 +1925,7 @@ class WEIGHTR2_OT_set_active_vertex_group(Operator):
 
     group_name: StringProperty(
         name="Group Name",
-        description="Aktif yapılacak vertex group adı",
+        description="Name of the vertex group to make active",
         default="",
     )
 
@@ -1614,7 +1937,7 @@ class WEIGHTR2_OT_set_active_vertex_group(Operator):
     def execute(self, context):
         obj = context.object
         if self.group_name not in obj.vertex_groups:
-            self.report({"WARNING"}, f"Vertex group '{self.group_name}' bulunamadı")
+            self.report({"WARNING"}, f"Vertex group '{self.group_name}' not found")
             return {"CANCELLED"}
         idx = obj.vertex_groups.find(self.group_name)
         obj.vertex_groups.active_index = idx
@@ -1798,114 +2121,7 @@ def _draw_weightr2_panel(layout, context):
 
 
 # ---------------------------------------------------------------------------
-# Rotation Flip — yerel quaternion delta (Euler sırası, tek parça dönüşüm)
-# ---------------------------------------------------------------------------
-
-class RotationFlipProperties(PropertyGroup):
-    angle_x: FloatProperty(
-        name="Delta X",
-        description="Rotation delta around local X (intrinsic order follows Euler Order below)",
-        default=0.0,
-        subtype='ANGLE',
-    )
-    angle_y: FloatProperty(
-        name="Delta Y",
-        description="Rotation delta around local Y (intrinsic order follows Euler Order below)",
-        default=0.0,
-        subtype='ANGLE',
-    )
-    angle_z: FloatProperty(
-        name="Delta Z",
-        description="Rotation delta around local Z (intrinsic order follows Euler Order below)",
-        default=0.0,
-        subtype='ANGLE',
-    )
-    euler_order: EnumProperty(
-        name="Euler Order",
-        description="Order used to build the delta quaternion from Delta X/Y/Z",
-        items=[
-            ('XYZ', "XYZ", "Euler XYZ"),
-            ('XZY', "XZY", "Euler XZY"),
-            ('YXZ', "YXZ", "Euler YXZ"),
-            ('YZX', "YZX", "Euler YZX"),
-            ('ZXY', "ZXY", "Euler ZXY"),
-            ('ZYX', "ZYX", "Euler ZYX"),
-        ],
-        default='XYZ',
-    )
-
-
-class OBJECT_OT_R2RotationFlip(Operator):
-    bl_idname = "object.r2_rotation_flip"
-    bl_label = "Rotation Flip"
-    bl_description = (
-        "Rotate object pivot (local orientation) only; mesh stays fixed in world space. "
-        "Does not change Object Delta rotation (Unity-friendly)"
-    )
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        if context.mode != 'OBJECT':
-            return False
-        obj = context.active_object
-        return obj is not None and obj.type == 'MESH'
-
-    def execute(self, context):
-        obj = context.active_object
-        props = obj.rotation_flip_props
-        old_rotation_mode = obj.rotation_mode
-
-        delta_euler = Euler(
-            (props.angle_x, props.angle_y, props.angle_z),
-            props.euler_order,
-        )
-        delta_q = delta_euler.to_quaternion()
-
-        mw_old = obj.matrix_world.copy()
-
-        loc, rot, sca = obj.matrix_basis.decompose()
-        q_new = (rot @ delta_q).normalized()
-
-        obj.rotation_mode = 'QUATERNION'
-        obj.rotation_quaternion = q_new
-        obj.location = loc
-        obj.scale = sca
-
-        depsgraph = context.evaluated_depsgraph_get()
-        obj_eval = obj.evaluated_get(depsgraph)
-        mw_new = obj_eval.matrix_world.copy()
-
-        t_fix = mw_new.inverted_safe() @ mw_old
-
-        mesh = obj.data
-        for v in mesh.vertices:
-            v.co = t_fix @ v.co
-
-        if mesh.shape_keys:
-            for kb in mesh.shape_keys.key_blocks:
-                for v_el in kb.data:
-                    v_el.co = t_fix @ v_el.co
-
-        mesh.update()
-
-        if old_rotation_mode == 'QUATERNION':
-            obj.rotation_mode = 'QUATERNION'
-            obj.rotation_quaternion = q_new
-        elif old_rotation_mode == 'AXIS_ANGLE':
-            obj.rotation_mode = 'AXIS_ANGLE'
-            axis, angle = q_new.to_axis_angle()
-            obj.rotation_axis_angle = Vector((axis[0], axis[1], axis[2], angle))
-        else:
-            obj.rotation_mode = old_rotation_mode
-            obj.rotation_euler = q_new.to_euler(old_rotation_mode)
-
-        self.report({'INFO'}, "Rotation Flip applied (pivot only; mesh world position unchanged)")
-        return {'FINISHED'}
-
-
-# ---------------------------------------------------------------------------
-# R2Tools Panels - Her araç ayrı bölüm (Tool sekmesindeki gibi collapsible)
+# R2Tools Panels - one collapsible section per tool
 # ---------------------------------------------------------------------------
 
 class R2TOOLS_PT_ShapeKeys(bpy.types.Panel):
@@ -1936,46 +2152,6 @@ class R2TOOLS_PT_ShapeKeys(bpy.types.Panel):
             row.operator("shaper2.create_symmetry", text="Create Symmetry")
         else:
             layout.label(text="Please select a mesh with shape keys.")
-
-
-class R2TOOLS_PT_RotationFlip(bpy.types.Panel):
-    bl_label = "Rotation Flip"
-    bl_idname = "R2TOOLS_PT_RotationFlip"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'R2Tools'
-    bl_options = {'DEFAULT_CLOSED'}
-
-    @classmethod
-    def poll(cls, context):
-        return (
-            context.mode == 'OBJECT'
-            and context.active_object is not None
-            and context.active_object.type == 'MESH'
-        )
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-
-        obj = context.active_object
-        props = obj.rotation_flip_props
-
-        box = layout.box()
-        box.label(text="Pivot rotation (local delta)", icon='ORIENTATION_GIMBAL')
-        box.label(text="Mesh stays in world space; only pivot/orientation changes.")
-        box.label(text="Object Delta rotation is not modified.")
-
-        col = box.column(align=True)
-        col.prop(props, "angle_x")
-        col.prop(props, "angle_y")
-        col.prop(props, "angle_z")
-        col.prop(props, "euler_order")
-
-        row = layout.row()
-        row.scale_y = 1.4
-        row.operator("object.r2_rotation_flip", icon='FILE_REFRESH')
 
 
 class R2TOOLS_PT_ShapeKeyTransfer(bpy.types.Panel):
@@ -2023,8 +2199,6 @@ class R2TOOLS_PT_ShapeKeyTransfer(bpy.types.Panel):
             box.label(text="Different vertex counts detected", icon='INFO')
             box.label(text=f"Source: {len(source_obj.data.vertices)}, Target: {len(obj.data.vertices)}")
             box.label(text="Only shape key names and values will be transferred")
-
-        layout.prop(props, "auto_transfer")
 
         if source_obj:
             layout.prop(props, "only_selected_vertices")
@@ -2228,8 +2402,32 @@ class R2TOOLS_PT_VertMirror(bpy.types.Panel):
         row.operator("object.mirror_sharp", text="Sharp")
 
 
+class R2TOOLS_PT_VertexGradient(bpy.types.Panel):
+    bl_label = "Vertex Gradient"
+    bl_idname = "R2TOOLS_PT_VertexGradient"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'R2Tools'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        return obj is not None and obj.type == 'MESH'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.vertex_gradient_props
+
+        layout.prop(props, "axis_direction")
+        layout.prop(props, "end_color", text="Color (1)")
+        layout.operator("mesh.apply_vertex_gradient", text="Apply Vertex Gradient")
+
+
 class R2TOOLS_PT_WeightCollections(bpy.types.Panel):
-    """Weight Collections — tüm modlarda görünür."""
+    """Weight Collections - visible in every mode."""
     bl_label = "Weight Collections"
     bl_idname = "R2TOOLS_PT_WeightCollections"
     bl_space_type = 'VIEW_3D'
@@ -2273,6 +2471,8 @@ classes = (
     OBJECT_OT_MirrorCrease,
     OBJECT_OT_MirrorSeam,
     OBJECT_OT_MirrorSharp,
+    VertexGradientProperties,
+    MESH_OT_apply_vertex_gradient,
     # WeightR2
     WEIGHTR2_UL_vertex_groups,
     WeightCollectionGroupItem,
@@ -2284,17 +2484,15 @@ classes = (
     OBJECT_OT_weight_collection_remove_group,
     WEIGHTR2_OT_set_vertex_weight,
     WEIGHTR2_OT_set_active_vertex_group,
-    # R2Tools Panels (her biri ayrı bölüm, Tool sekmesi gibi)
+    # R2Tools Panels (one collapsible section each)
     R2TOOLS_PT_ShapeKeys,
-    RotationFlipProperties,
-    OBJECT_OT_R2RotationFlip,
-    R2TOOLS_PT_RotationFlip,
     R2TOOLS_PT_ShapeKeyTransfer,
     R2TOOLS_PT_VertexTransfer,
     R2TOOLS_PT_VertAxis,
     R2TOOLS_PT_VertCenter,
     R2TOOLS_PT_VertSymmetry,
     R2TOOLS_PT_VertMirror,
+    R2TOOLS_PT_VertexGradient,
     R2TOOLS_PT_WeightCollections,
 )
 
@@ -2304,21 +2502,21 @@ def register():
         bpy.utils.register_class(cls)
 
     bpy.types.Scene.axis_select_props = bpy.props.PointerProperty(type=AxisSelectProperties)
+    bpy.types.Scene.vertex_gradient_props = PointerProperty(type=VertexGradientProperties)
     bpy.types.Scene.vertex_transfer_props = PointerProperty(type=VertexTransferProperties)
     bpy.types.Object.shape_key_transfer_props = PointerProperty(type=ShapeKeyTransferProperties)
-    bpy.types.Object.rotation_flip_props = PointerProperty(type=RotationFlipProperties)
     bpy.types.Object.weight_collections_props = PointerProperty(type=WeightCollectionsProperties)
 
 
 def unregister():
     if hasattr(bpy.types.Scene, "axis_select_props"):
         del bpy.types.Scene.axis_select_props
+    if hasattr(bpy.types.Scene, "vertex_gradient_props"):
+        del bpy.types.Scene.vertex_gradient_props
     if hasattr(bpy.types.Scene, "vertex_transfer_props"):
         del bpy.types.Scene.vertex_transfer_props
     if hasattr(bpy.types.Object, "shape_key_transfer_props"):
         del bpy.types.Object.shape_key_transfer_props
-    if hasattr(bpy.types.Object, "rotation_flip_props"):
-        del bpy.types.Object.rotation_flip_props
     if hasattr(bpy.types.Object, "weight_collections_props"):
         del bpy.types.Object.weight_collections_props
 
